@@ -1,0 +1,10 @@
+# Compiled output — keep only the .ts sources
+*.d.ts
+*.js
+
+# Build artifacts
+dist/
+tsconfig.tsbuildinfo
+
+# Dependencies
+node_modules/
