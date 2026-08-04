@@ -23,7 +23,7 @@ export interface KanbanItem {
       @for (column of columns(); track column.id) {
         <div
           [class]="'pro-kanban-column pro-kanban-column--' + (column.color || color())"
-          (dragover)="$event.preventDefault()"
+          (dragover)="onDragOverColumn($event, column.id)"
           (drop)="onDropColumn($event, column.id)"
         >
           @if (renderColumnHeader()) {
@@ -39,13 +39,15 @@ export interface KanbanItem {
           }
 
           <div class="pro-kanban-cards-container">
-            @for (item of getColumnItems(column.id); track item.id) {
+            @for (item of getColumnItems(column.id); track item.id; let idx = $index) {
+              @if (draggedItem() && dragOverColumnId() === column.id && dragOverIndex() === idx) {
+                <div class="pro-kanban-drop-indicator"></div>
+              }
               <div
                 draggable="true"
                 (dragstart)="onDragStart($event, item)"
                 (dragend)="onDragEnd()"
-                (dragover)="$event.preventDefault()"
-                (dragenter)="onDragEnterCard($event, item)"
+                (dragover)="onDragOverCard($event, item, column.id, idx)"
                 [class.pro-kanban-card--dragging]="draggedItem()?.id === item.id"
                 class="pro-kanban-card"
                 (click)="handleCardClick(item)"
@@ -66,6 +68,10 @@ export interface KanbanItem {
                   }
                 }
               </div>
+            }
+
+            @if (draggedItem() && dragOverColumnId() === column.id && dragOverIndex() === getColumnItems(column.id).length) {
+              <div class="pro-kanban-drop-indicator"></div>
             }
 
             @if (getColumnItems(column.id).length === 0) {
@@ -90,14 +96,30 @@ export class KanbanComponent {
   itemsChange = output<KanbanItem[]>();
   itemClick = output<KanbanItem>();
 
+  // `dragOverColumnId`/`dragOverIndex` track the hover target continuously (updated
+  // on `dragover`), but `items` is only ever reordered once, on the final `drop`.
+  // Mutating the list on every `dragenter` (the previous approach) moves DOM nodes
+  // mid-gesture, which makes the browser re-evaluate drag hit-testing against the
+  // shifted layout and refire dragenter/dragleave — an oscillation that reads as
+  // flicker, worst right at drop. Keeping the list stable during hover avoids that.
   protected draggedItem = signal<KanbanItem | null>(null);
+  protected dragOverColumnId = signal<string | null>(null);
+  protected dragOverIndex = signal<number | null>(null);
 
   protected getColumnItems(columnId: string): KanbanItem[] {
     return this.items().filter(item => item.columnId === columnId);
   }
 
+  private clearDragState(): void {
+    this.draggedItem.set(null);
+    this.dragOverColumnId.set(null);
+    this.dragOverIndex.set(null);
+  }
+
   protected onDragStart(event: DragEvent, item: KanbanItem): void {
     this.draggedItem.set(item);
+    this.dragOverColumnId.set(item.columnId);
+    this.dragOverIndex.set(this.getColumnItems(item.columnId).findIndex(i => i.id === item.id));
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', item.id);
@@ -105,42 +127,58 @@ export class KanbanComponent {
   }
 
   protected onDragEnd(): void {
-    this.draggedItem.set(null);
+    this.clearDragState();
   }
 
-  protected onDragEnterCard(event: DragEvent, targetItem: KanbanItem): void {
-    const dragged = this.draggedItem();
-    if (!dragged || dragged.id === targetItem.id) return;
+  protected onDragOverCard(event: DragEvent, item: KanbanItem, columnId: string, index: number): void {
+    if (!this.draggedItem()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const isAfter = event.clientY > rect.top + rect.height / 2;
+    this.dragOverColumnId.set(columnId);
+    this.dragOverIndex.set(isAfter ? index + 1 : index);
+  }
 
-    const currentItems = [...this.items()];
-    const activeIndex = currentItems.findIndex(i => i.id === dragged.id);
-    const targetIndex = currentItems.findIndex(i => i.id === targetItem.id);
-
-    if (activeIndex !== -1 && targetIndex !== -1) {
-      const updatedDragged = { ...dragged, columnId: targetItem.columnId };
-      currentItems.splice(activeIndex, 1);
-      currentItems.splice(targetIndex, 0, updatedDragged);
-      this.itemsChange.emit(currentItems);
-      this.draggedItem.set(updatedDragged);
-    }
+  protected onDragOverColumn(event: DragEvent, columnId: string): void {
+    if (!this.draggedItem()) return;
+    event.preventDefault();
+    // Only the column background (not a card) forwards its dragover here uninterrupted;
+    // per-card handlers call stopPropagation() when they own the hit-test.
+    if (event.target !== event.currentTarget) return;
+    this.dragOverColumnId.set(columnId);
+    this.dragOverIndex.set(this.getColumnItems(columnId).length);
   }
 
   protected onDropColumn(event: DragEvent, columnId: string): void {
     const dragged = this.draggedItem();
+    const targetColumnId = this.dragOverColumnId() ?? columnId;
+    const targetIndex = this.dragOverIndex() ?? this.getColumnItems(targetColumnId).length;
+    this.clearDragState();
     if (!dragged) return;
+    this.moveItem(dragged, targetColumnId, targetIndex);
+  }
 
-    const currentItems = [...this.items()];
-    const activeIndex = currentItems.findIndex(i => i.id === dragged.id);
+  private moveItem(item: KanbanItem, toColumnId: string, toIndex: number): void {
+    const withoutItem = this.items().filter(i => i.id !== item.id);
+    const destCount = withoutItem.filter(i => i.columnId === toColumnId).length;
+    const clampedIndex = Math.min(Math.max(toIndex, 0), destCount);
+    const movedItem = item.columnId === toColumnId ? item : { ...item, columnId: toColumnId };
 
-    if (activeIndex !== -1) {
-      const item = currentItems[activeIndex];
-      if (item.columnId !== columnId) {
-        currentItems.splice(activeIndex, 1);
-        currentItems.push({ ...item, columnId });
-        this.itemsChange.emit(currentItems);
+    const result: KanbanItem[] = [];
+    let seenInColumn = 0;
+    let inserted = false;
+    for (const current of withoutItem) {
+      if (!inserted && current.columnId === toColumnId && seenInColumn === clampedIndex) {
+        result.push(movedItem);
+        inserted = true;
       }
+      if (current.columnId === toColumnId) seenInColumn++;
+      result.push(current);
     }
-    this.draggedItem.set(null);
+    if (!inserted) result.push(movedItem);
+
+    this.itemsChange.emit(result);
   }
 
   protected handleCardClick(item: KanbanItem): void {
